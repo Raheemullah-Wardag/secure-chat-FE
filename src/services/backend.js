@@ -42,6 +42,15 @@ export const backend = {
     const query = new URLSearchParams({ page: String(page), pageSize: String(pageSize) })
     return request(`/api/Conversations/${conversationId}/messages?${query}`, { token })
   },
+  getIceServers(token) {
+    return request('/api/WebRtc/ice-servers', { token })
+  },
+  getPresence(userId, token) {
+    return request(`/api/WebRtc/presence/${userId}`, { token })
+  },
+  getOnlineUserIds(token) {
+    return request('/api/WebRtc/presence', { token })
+  },
   connect(token, handlers) {
     const connection = new HubConnectionBuilder()
       .withUrl(`${apiBaseUrl}/hubs/chat`, { accessTokenFactory: () => token })
@@ -50,6 +59,10 @@ export const backend = {
       .build()
 
     connection.on('ReceiveMessage', handlers.onMessage)
+    connection.on('UserPresenceChanged', handlers.onPresenceChanged)
+    connection.on('ReceiveWebRtcOffer', handlers.onWebRtcOffer)
+    connection.on('ReceiveWebRtcAnswer', handlers.onWebRtcAnswer)
+    connection.on('ReceiveIceCandidate', handlers.onIceCandidate)
     connection.onreconnecting(handlers.onReconnecting)
     connection.onreconnected(handlers.onReconnected)
     connection.onclose(handlers.onClose)

@@ -122,10 +122,10 @@ export function Conversation({ conversation, person, files, connection, detailsO
     } catch (failure) { setError(failure.message) }
   }
 
-  function addFiles(items) {
+  async function addFiles(items) {
     const failures = []
     for (const file of items) {
-      try { service.transfers.send(id, file) }
+      try { await service.transfers.send(id, file) }
       catch (failure) { failures.push(file.name + ' — ' + failure.message) }
     }
     setError(failures.join(' '))
@@ -145,7 +145,7 @@ export function Conversation({ conversation, person, files, connection, detailsO
     event.preventDefault()
     dragDepth.current = 0
     setDragging(false)
-    addFiles(event.dataTransfer.files)
+    void addFiles(event.dataTransfer.files)
   }}>
     <header className="conversation-header">
       <IconButton className="mobile-back" icon={ArrowLeft} label={copy.backToMessages} onClick={onBack} />
@@ -194,11 +194,11 @@ export function Conversation({ conversation, person, files, connection, detailsO
     <footer className="composer-wrap">
       {error && <div role="alert" className="composer-error"><span>{error}</span><IconButton icon={X} label={copy.dismissMessageError} onClick={() => setError('')} /></div>}
       <form className="composer" onSubmit={send}>
-        <input ref={picker} type="file" multiple hidden disabled={service.snapshot().backendMode} onChange={event => {
-          addFiles(event.target.files)
+        <input ref={picker} type="file" multiple hidden onChange={event => {
+          void addFiles(event.target.files)
           event.target.value = ''
         }} />
-        <IconButton icon={Paperclip} label={copy.attachFiles} disabled={!connected || service.snapshot().backendMode} onClick={() => picker.current.click()} />
+        <IconButton icon={Paperclip} label={copy.attachFiles} disabled={!connected} onClick={() => picker.current.click()} />
         <textarea rows={1} aria-label={copy.message} aria-describedby="compose-hint" value={draft}
           onChange={event => updateDraft(event.target.value)}
           placeholder={copy.messagePlaceholder} onKeyDown={event => {

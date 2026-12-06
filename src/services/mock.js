@@ -2,6 +2,7 @@ import { copy } from '../content/en.js'
 import { contacts, createSeed } from './seed.js'
 import { createLimiter, demoCredentials, passwordValid, STORAGE_TTL, validateFile, validateMessage, validateRegistration } from './rules.js'
 import { backend } from './backend.js'
+import { PeerTransferManager } from './p2p.js'
 
 const wait = (ms = 180) => new Promise(resolve => setTimeout(resolve, ms))
 const newId = () => crypto.randomUUID()
@@ -40,7 +41,7 @@ export function createMockService({ useBackend = false } = {}) {
   const workspaces = new Map()
   const timers = new Map()
   const loginLimits = new Map()
-  let sessionTimer, reconnectTimer, hubConnection
+  let sessionTimer, reconnectTimer, hubConnection, peerTransfers
   let backendSession = useBackend ? storedSession : null
   const historyPages = new Map()
   const people = contacts.map(contact => ({ ...contact }))
@@ -75,6 +76,8 @@ export function createMockService({ useBackend = false } = {}) {
       void hubConnection.stop()
       hubConnection = null
     }
+    peerTransfers?.close()
+    peerTransfers = null
     backendSession = null
     historyPages.clear()
     try { localStorage.removeItem(sessionKey) } catch { /* Storage is optional during sign-out. */ }
@@ -97,12 +100,36 @@ export function createMockService({ useBackend = false } = {}) {
   }
   const backendMessage = message => ({
     id: message.id,
-    kind: 'text',
+    kind: message.type === 1 || message.type === 'File' ? 'file' : 'text',
+    fileId: message.type === 1 || message.type === 'File' ? message.id : undefined,
+    transferId: message.transferId,
     body: message.content,
     mine: message.senderId === state.user?.id,
     at: Date.parse(message.sentAtUtc),
     delivery: 'Sent',
   })
+  const fileFromBackendMessage = (message, existing = {}) => ({
+    ...existing,
+    id: message.id,
+    transferId: message.transferId,
+    conversationId: message.conversationId,
+    name: message.fileName || message.content,
+    size: message.fileSizeBytes,
+    route: 'Direct',
+    state: 'Completed',
+    progress: 100,
+    speed: 0,
+  })
+  const findTransferFile = (area, transferId) =>
+    [...area.files.entries()].find(([, file]) => file.transferId === transferId)
+  const updateTransferFile = (area, transferId, patch) => {
+    const [existingId, existing] = area.files.has(transferId)
+      ? [transferId, area.files.get(transferId)]
+      : findTransferFile(area, transferId) ?? [transferId, { id: transferId, transferId }]
+    const updated = { ...existing, ...patch, id: existingId, transferId }
+    area.files.set(existingId, updated)
+    return updated
+  }
   const backendConversation = item => {
     const peer = item.participants.find(participant => participant.id !== state.user?.id)
     return {
@@ -121,7 +148,7 @@ export function createMockService({ useBackend = false } = {}) {
       conversations: [...area.conversations.values()]
         .sort((a, b) => (b.messages.at(-1)?.at ?? b.updatedAt) - (a.messages.at(-1)?.at ?? a.updatedAt))
         .map(({ messages, ...item }) => ({ ...item, last: messages.at(-1) })),
-      files: {},
+      files: Object.fromEntries([...area.files].map(([id, file]) => [id, fileView(file)])),
     })
   }
   const acceptBackendMessage = incoming => {
@@ -129,6 +156,18 @@ export function createMockService({ useBackend = false } = {}) {
     const conversation = area?.conversations.get(incoming.conversationId)
     if (!conversation) return
     const message = backendMessage(incoming)
+    if (message.kind === 'file') {
+      const current = incoming.transferId ? findTransferFile(area, incoming.transferId) : null
+      if (current) area.files.delete(current[0])
+      area.files.set(message.id, fileFromBackendMessage(incoming, current?.[1]))
+      if (incoming.transferId) {
+        conversation.fileIds = conversation.fileIds.filter(id => id !== incoming.transferId)
+      }
+      if (!conversation.fileIds.includes(message.id)) conversation.fileIds.unshift(message.id)
+      if (incoming.transferId) {
+        conversation.messages = conversation.messages.filter(item => item.transferId !== incoming.transferId)
+      }
+    }
     if (!conversation.messages.some(item => item.id === message.id)) {
       conversation.messages.push(message)
       conversation.messages.sort((a, b) => a.at - b.at)
@@ -139,23 +178,31 @@ export function createMockService({ useBackend = false } = {}) {
   const hydrateBackend = async () => {
     if (!backendSession) return
     const session = backendSession
-    const [users, conversations] = await Promise.all([
+    const [users, conversations, onlineUserIds] = await Promise.all([
       backend.get('/api/Users', session.token),
       backend.get('/api/Conversations', session.token),
+      backend.getOnlineUserIds(session.token),
     ])
     if (backendSession !== session) return
     const area = workspace()
+    const onlineUsers = new Set(onlineUserIds)
     area.contacts = users.map(user => ({
       id: user.id,
       username: user.username,
       name: user.username,
       email: user.email,
       color: 'blue',
-      online: false,
+      online: onlineUsers.has(user.id),
     }))
     const loaded = await Promise.all(conversations.map(async item => {
       const conversation = backendConversation(item)
       const page = await backend.messages(item.id, 1, 30, session.token)
+      for (const message of page.items) {
+        if (message.type === 1 || message.type === 'File') {
+          area.files.set(message.id, fileFromBackendMessage(message))
+          conversation.fileIds.unshift(message.id)
+        }
+      }
       conversation.messages = page.items.map(backendMessage)
       conversation.updatedAt = conversation.messages.at(-1)?.at ?? conversation.updatedAt
       historyPages.set(item.id, 1)
@@ -168,13 +215,121 @@ export function createMockService({ useBackend = false } = {}) {
   const startBackendSession = async () => {
     const session = backendSession
     if (!session) return
-    const area = workspace()
     hubConnection = backend.connect(session.token, {
       onMessage: acceptBackendMessage,
+      onPresenceChanged: presence => {
+        const area = workspace()
+        if (!area) return
+        area.contacts = area.contacts.map(person =>
+          person.id === presence.userId ? { ...person, online: presence.isOnline } : person)
+        refreshBackend(area)
+      },
+      onWebRtcOffer: offer => { void peerTransfers?.receiveOffer(offer) },
+      onWebRtcAnswer: answer => { void peerTransfers?.receiveAnswer(answer) },
+      onIceCandidate: candidate => { void peerTransfers?.receiveCandidate(candidate) },
       onReconnecting: () => publish({ connection: 'reconnecting' }),
       onReconnected: () => publish({ connection: 'connected' }),
       onClose: () => { if (backendSession === session) publish({ connection: 'offline' }) },
     })
+    peerTransfers = new PeerTransferManager(
+      hubConnection,
+      () => backend.getIceServers(session.token),
+      {
+        onStarted: context => {
+          if (context.direction !== 'send') return
+          const area = workspace()
+          const conversation = area?.conversations.get(context.conversationId)
+          if (!conversation) return
+          area.files.set(context.transferId, {
+            id: context.transferId,
+            transferId: context.transferId,
+            conversationId: context.conversationId,
+            name: context.fileName,
+            size: context.fileSizeBytes,
+            blob: context.file,
+            route: 'Direct',
+            state: 'Transferring',
+            progress: 0,
+            speed: 0,
+          })
+          conversation.fileIds.unshift(context.transferId)
+          conversation.messages.push({
+            id: context.transferId,
+            transferId: context.transferId,
+            kind: 'file',
+            fileId: context.transferId,
+            mine: true,
+            at: Date.now(),
+            delivery: 'Sending',
+          })
+          refreshBackend(area)
+        },
+        onMetadata: context => {
+          const area = workspace()
+          const conversation = area?.conversations.get(context.conversationId)
+          if (!area || !conversation) return
+          updateTransferFile(area, context.transferId, {
+            conversationId: context.conversationId,
+            route: 'Direct',
+            state: 'Transferring',
+            progress: 0,
+            speed: 0,
+            name: context.fileName,
+            size: context.fileSizeBytes,
+            contentType: context.contentType,
+          })
+          if (!conversation.fileIds.includes(context.transferId)) conversation.fileIds.unshift(context.transferId)
+          refreshBackend(area)
+        },
+        onProgress: (context, progress) => {
+          const area = workspace()
+          if (!area) return
+          updateTransferFile(area, context.transferId, { progress, speed: 0 })
+          refreshBackend(area)
+        },
+        onSent: context => {
+          const area = workspace()
+          if (!area) return
+          updateTransferFile(area, context.transferId, {
+            state: 'Completed', progress: 100, speed: 0, blob: context.file,
+          })
+          refreshBackend(area)
+        },
+        onReceived: (context, blob) => {
+          const area = workspace()
+          const conversation = area?.conversations.get(context.conversationId)
+          if (!area || !conversation) return
+          updateTransferFile(area, context.transferId, {
+            conversationId: context.conversationId,
+            name: context.fileName,
+            size: context.fileSizeBytes,
+            contentType: context.contentType,
+            blob,
+            route: 'Direct',
+            state: 'Completed',
+            progress: 100,
+            speed: 0,
+          })
+          if (!conversation.fileIds.includes(context.transferId)) conversation.fileIds.unshift(context.transferId)
+          refreshBackend(area)
+        },
+        onFailed: (context, failure) => {
+          const area = workspace()
+          if (!area) return
+          updateTransferFile(area, context.transferId, {
+            state: 'Failed', speed: 0, error: failure.message,
+          })
+          refreshBackend(area)
+        },
+        onCancelled: context => {
+          const area = workspace()
+          if (!area) return
+          updateTransferFile(area, context.transferId, { state: 'Cancelled', speed: 0 })
+          refreshBackend(area)
+        },
+        onError: failure => publish({ transferError: failure.message }),
+      },
+    )
     try {
       await hydrateBackend()
       if (backendSession !== session) return
@@ -455,10 +610,14 @@ export function createMockService({ useBackend = false } = {}) {
     transfers: {
       send(conversationId, blob) {
         requireConnection()
-        if (backendSession) throw new Error('File sharing is not available from the backend yet.')
         const error = validateFile(blob)
         if (error) throw new Error(error)
         const area = workspace()
+        if (backendSession) {
+          const conversation = area.conversations.get(conversationId)
+          if (!conversation || !peerTransfers) throw new Error(copy.invalidContact)
+          return peerTransfers.sendFile(conversationId, conversation.contactId, blob)
+        }
         const file = { id: newId(), conversationId, name: blob.name, size: blob.size, blob }
         area.files.set(file.id, file)
         area.conversations.get(conversationId).fileIds.unshift(file.id)
@@ -468,6 +627,10 @@ export function createMockService({ useBackend = false } = {}) {
       cancel(id) {
         const area = workspace()
         if (area?.files.get(id)?.state !== 'Transferring') return
+        if (backendSession) {
+          peerTransfers?.cancel(id)
+          return
+        }
         stopTimer(id)
         updateFile(area, id, { state: 'Cancelled', speed: 0 })
       },
@@ -476,6 +639,10 @@ export function createMockService({ useBackend = false } = {}) {
         const area = workspace()
         const file = area.files.get(id)
         if (file?.state !== 'Failed') return
+        if (backendSession) {
+          if (!file.blob) throw new Error('This file cannot be retried after reloading the page.')
+          return peerTransfers.sendFile(file.conversationId, area.conversations.get(file.conversationId).contactId, file.blob)
+        }
         updateFile(area, id, { fallback: false })
         startTransfer(area, file, 'auto')
       },

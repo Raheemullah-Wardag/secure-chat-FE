@@ -102,8 +102,8 @@ export function FileCard({ file, compact = false, onError, connected = true }) {
         {status === 'Expired' ? copy.fileExpired : status === 'Completed' && file.route === 'Stored' ? copy.available : copy.transferStates[status]}
       </span>
       {status === 'Transferring' && <span className="muted">{file.progress}% · {formatSize(file.speed)}/s</span>}
-      {status === 'Failed' && <button type="button" className="text-button" disabled={!connected} onClick={() => {
-        try { service.transfers.retry(file.id) } catch (error) { onError(error.message) }
+      {status === 'Failed' && <button type="button" className="text-button" disabled={!connected} onClick={async () => {
+        try { await service.transfers.retry(file.id) } catch (error) { onError(error.message) }
       }}>{copy.retry}</button>}
     </div>
     {status === 'Transferring' && <div className="transfer-line">
