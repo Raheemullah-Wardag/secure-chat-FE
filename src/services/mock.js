@@ -414,6 +414,9 @@ export function createMockService({ useBackend = false } = {}) {
       },
       send(id, body) {
         requireConnection()
+        if (backendSession && body.trim().length > 2000) {
+          throw new Error('Message must be between 1 and 2000 characters.')
+        }
         const errors = validateMessage(body)
         if (errors) throw new Error(errors)
         const area = workspace()

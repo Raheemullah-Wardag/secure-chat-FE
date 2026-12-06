@@ -41,6 +41,7 @@ export function Conversation({ conversation, person, files, connection, detailsO
   const [dragging, setDragging] = useState(false)
   const [error, setError] = useState('')
   const latestId = conversation.last?.id
+  const messageLimit = service.snapshot().backendMode ? 2000 : MESSAGE_LIMIT
 
   useEffect(() => {
     alive.current = true
@@ -193,11 +194,11 @@ export function Conversation({ conversation, person, files, connection, detailsO
     <footer className="composer-wrap">
       {error && <div role="alert" className="composer-error"><span>{error}</span><IconButton icon={X} label={copy.dismissMessageError} onClick={() => setError('')} /></div>}
       <form className="composer" onSubmit={send}>
-        <input ref={picker} type="file" multiple hidden onChange={event => {
+        <input ref={picker} type="file" multiple hidden disabled={service.snapshot().backendMode} onChange={event => {
           addFiles(event.target.files)
           event.target.value = ''
         }} />
-        <IconButton icon={Paperclip} label={copy.attachFiles} disabled={!connected} onClick={() => picker.current.click()} />
+        <IconButton icon={Paperclip} label={copy.attachFiles} disabled={!connected || service.snapshot().backendMode} onClick={() => picker.current.click()} />
         <textarea rows={1} aria-label={copy.message} aria-describedby="compose-hint" value={draft}
           onChange={event => updateDraft(event.target.value)}
           placeholder={copy.messagePlaceholder} onKeyDown={event => {
@@ -209,7 +210,7 @@ export function Conversation({ conversation, person, files, connection, detailsO
         <button type="submit" className="send-button" title={copy.sendMessage} aria-label={copy.sendMessage} disabled={!connected || !draft.trim()}><Send size={18} /></button>
       </form>
       <div className="composer-help"><span id="compose-hint">{copy.keyboardHint}</span>
-        <span className={draft.length > MESSAGE_LIMIT ? 'error-text' : ''}>{draft.length.toLocaleString()} / 4,000</span>
+        <span className={draft.length > messageLimit ? 'error-text' : ''}>{draft.length.toLocaleString()} / {messageLimit.toLocaleString()}</span>
       </div>
     </footer>
     {dragging && <div className="drop-overlay"><FolderOpen size={36} /><strong>{copy.dropFiles}</strong><span>{copy.fileHint}</span></div>}
