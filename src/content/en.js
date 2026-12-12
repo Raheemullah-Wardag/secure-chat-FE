@@ -83,7 +83,7 @@ export const copy = {
   fileExpired: "File expired",
   available: "Available",
   retry: "Retry",
-  transferProgress: "Simulated transfer progress for",
+  transferProgress: "Transfer progress for",
   cancel: "Cancel",
   transferFallback: "Switched to Stored after Direct was unavailable.",
   expires: "Expires",

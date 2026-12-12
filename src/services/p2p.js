@@ -1,5 +1,6 @@
 const CHUNK_SIZE = 64 * 1024
 const BUFFER_LIMIT = 1024 * 1024
+const CONNECTION_TIMEOUT = 30 * 1000;
 const TRANSFER_TIMEOUT = 5 * 60 * 1000
 
 export class PeerTransferManager {
@@ -152,6 +153,20 @@ export class PeerTransferManager {
       signalReady: false,
       complete: false,
     }
+    context.connectionTimeout = setTimeout(() => {
+      if (!context.complete && context.channel?.readyState !== 'open') {
+        this.fail(context, new Error(
+          'Could not establish a direct peer-to-peer connection within 30 seconds. This network may require a TURN relay.',
+        ))
+      }
+    }, CONNECTION_TIMEOUT)
+    context.peer.onconnectionstatechange = () => {
+      if (context.peer.connectionState === 'failed') {
+        this.fail(context, new Error(
+          'The direct peer-to-peer connection failed. Check network connectivity; a TURN relay may be required.',
+        ))
+      }
+    }
     context.peer.onicecandidate = event => {
       if (!event.candidate) return
       context.localCandidates.push(event.candidate.toJSON())
@@ -171,6 +186,7 @@ export class PeerTransferManager {
     channel.binaryType = 'arraybuffer'
     channel.bufferedAmountLowThreshold = BUFFER_LIMIT / 2
     channel.onopen = () => {
+      clearTimeout(context.connectionTimeout)
       if (context.direction === 'send') void this.sendChunks(context)
     }
     channel.onmessage = event => { void this.receiveData(context, event.data) }
@@ -308,6 +324,7 @@ export class PeerTransferManager {
   }
 
   cleanup(context) {
+    clearTimeout(context.connectionTimeout)
     clearTimeout(context.timeout)
     context.channel?.close()
     context.peer.close()

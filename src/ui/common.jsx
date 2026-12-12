@@ -110,6 +110,7 @@ export function FileCard({ file, compact = false, onError, connected = true }) {
       <progress value={file.progress} max={100} aria-label={(copy.transferProgress + ' ') + file.name} />
       <button type="button" className="text-button" onClick={() => service.transfers.cancel(file.id)}>{copy.cancel}</button>
     </div>}
+    {status === 'Failed' && file.error && <small className="error-text">{file.error}</small>}
     {file.fallback && <small className="muted">{copy.transferFallback}</small>}
     {status === 'Completed' && file.expiresAt && <small className="muted" title={new Date(file.expiresAt).toLocaleString()}>{copy.expires + ' '}{formatDate(file.expiresAt)}{' ' + copy.expiresAtConnector + ' '}{formatTime(file.expiresAt)}</small>}
   </div>
