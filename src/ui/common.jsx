@@ -75,9 +75,9 @@ export function FileCard({ file, compact = false, onError, connected = true }) {
   const Route = file.route === 'Direct' ? Zap : Cloud
   const expires = file.expiresAt && file.expiresAt <= Date.now()
   const status = expires ? 'Expired' : file.state
-  function download() {
+  async function download() {
     try {
-      const { blob, name } = service.transfers.download(file.id)
+      const { blob, name } = await service.transfers.download(file.id)
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement('a')
       anchor.href = url

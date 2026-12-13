@@ -44,6 +44,7 @@ export function createMockService({ useBackend = false } = {}) {
   let sessionTimer, reconnectTimer, hubConnection, peerTransfers
   let backendSession = useBackend ? storedSession : null
   const historyPages = new Map()
+  const fallbackUploads = new Map()
   const people = contacts.map(contact => ({ ...contact }))
   let state = {
     user: backendSession?.user ?? null, connection: backendSession ? 'reconnecting' : 'connected',
@@ -58,7 +59,14 @@ export function createMockService({ useBackend = false } = {}) {
   const publicUser = ({ id, username, displayName, email }) => ({ id, username, displayName, email })
   const fileView = file => {
     const { blob, ...view } = file
-    return { ...view, available: Boolean(blob && file.state === 'Completed' && (!file.expiresAt || file.expiresAt > Date.now())) }
+    return {
+      ...view,
+      available: Boolean(
+        (blob || file.storedFileId) &&
+        file.state === 'Completed' &&
+        (!file.expiresAt || file.expiresAt > Date.now())
+      ),
+    }
   }
   const refresh = (area = workspace()) => {
     if (!area || workspace() !== area) return
@@ -112,16 +120,21 @@ export function createMockService({ useBackend = false } = {}) {
     ...existing,
     id: message.id,
     transferId: message.transferId,
+    storedFileId: message.storedFileId,
     conversationId: message.conversationId,
     name: message.fileName || message.content,
     size: message.fileSizeBytes,
-    route: 'Direct',
+    route: message.storedFileId ? 'Stored' : 'Direct',
     state: 'Completed',
     progress: 100,
     speed: 0,
+    expiresAt: message.fileExpiresAtUtc ? Date.parse(message.fileExpiresAtUtc) : undefined,
+    fallback: Boolean(message.storedFileId),
   })
   const findTransferFile = (area, transferId) =>
     [...area.files.entries()].find(([, file]) => file.transferId === transferId)
+  const findStoredFile = (area, storedFileId) =>
+    [...area.files.entries()].find(([, file]) => file.storedFileId === storedFileId)
   const updateTransferFile = (area, transferId, patch) => {
     const [existingId, existing] = area.files.has(transferId)
       ? [transferId, area.files.get(transferId)]
@@ -157,11 +170,16 @@ export function createMockService({ useBackend = false } = {}) {
     if (!conversation) return
     const message = backendMessage(incoming)
     if (message.kind === 'file') {
-      const current = incoming.transferId ? findTransferFile(area, incoming.transferId) : null
+      const current = incoming.transferId
+        ? findTransferFile(area, incoming.transferId)
+        : incoming.storedFileId ? findStoredFile(area, incoming.storedFileId) : null
       if (current) area.files.delete(current[0])
       area.files.set(message.id, fileFromBackendMessage(incoming, current?.[1]))
       if (incoming.transferId) {
         conversation.fileIds = conversation.fileIds.filter(id => id !== incoming.transferId)
+      }
+      if (current) {
+        conversation.fileIds = conversation.fileIds.filter(id => id !== current[0])
       }
       if (!conversation.fileIds.includes(message.id)) conversation.fileIds.unshift(message.id)
       if (incoming.transferId) {
@@ -174,6 +192,32 @@ export function createMockService({ useBackend = false } = {}) {
       if (!message.mine && window.document.visibilityState !== 'visible') conversation.unread++
     }
     refreshBackend(area)
+  }
+  const uploadFallbackFile = async (conversationId, blob, existingId) => {
+    const key = `${conversationId}:${blob.name}:${blob.size}`
+    const pending = fallbackUploads.get(key)
+    if (pending) return pending
+
+    const upload = (async () => {
+      const area = workspace()
+      if (!area || !backendSession) throw new Error(copy.signInAgain)
+      const message = await backend.uploadFallback(conversationId, blob, backendSession.token)
+      const existing = existingId ? area.files.get(existingId) : null
+      if (existing) {
+        const stored = fileFromBackendMessage(message, existing)
+        stored.id = existingId
+        area.files.set(existingId, stored)
+      }
+      acceptBackendMessage(message)
+      return message
+    })()
+
+    fallbackUploads.set(key, upload)
+    try {
+      return await upload
+    } finally {
+      fallbackUploads.delete(key)
+    }
   }
   const hydrateBackend = async () => {
     if (!backendSession) return
@@ -320,6 +364,10 @@ export function createMockService({ useBackend = false } = {}) {
             state: 'Failed', speed: 0, error: failure.message,
           })
           refreshBackend(area)
+          if (context.direction === 'send' && context.file) {
+            void uploadFallbackFile(context.conversationId, context.file, context.transferId)
+              .catch(error => publish({ transferError: error.message }))
+          }
         },
         onCancelled: context => {
           const area = workspace()
@@ -608,7 +656,7 @@ export function createMockService({ useBackend = false } = {}) {
       setDraft: (id, value) => workspace()?.drafts.set(id, value),
     },
     transfers: {
-      send(conversationId, blob) {
+      async send(conversationId, blob) {
         requireConnection()
         const error = validateFile(blob)
         if (error) throw new Error(error)
@@ -616,7 +664,12 @@ export function createMockService({ useBackend = false } = {}) {
         if (backendSession) {
           const conversation = area.conversations.get(conversationId)
           if (!conversation || !peerTransfers) throw new Error(copy.invalidContact)
-          return peerTransfers.sendFile(conversationId, conversation.contactId, blob)
+          try {
+            return await peerTransfers.sendFile(conversationId, conversation.contactId, blob)
+          } catch (failure) {
+            const message = await uploadFallbackFile(conversationId, blob)
+            return message.storedFileId
+          }
         }
         const file = { id: newId(), conversationId, name: blob.name, size: blob.size, blob }
         area.files.set(file.id, file)
@@ -657,6 +710,10 @@ export function createMockService({ useBackend = false } = {}) {
         if (!file || !fileView(file).available) throw new Error(copy.fileUnavailable)
         const retry = area.fileLimit()
         if (retry) throw rateError(retry)
+        if (backendSession && file.storedFileId) {
+          return backend.downloadStored(file.storedFileId, backendSession.token)
+            .then(blob => ({ blob, name: file.name }))
+        }
         return { blob: file.blob, name: file.name }
       },
     },

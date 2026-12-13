@@ -2,22 +2,31 @@ import { HubConnectionBuilder, LogLevel } from '@microsoft/signalr'
 
 const apiBaseUrl = (import.meta.env?.VITE_API_URL ?? '').replace(/\/$/, '')
 
+async function responseError(response) {
+  let message = `Request failed (${response.status}).`
+  const text = await response.text()
+  if (!text) return message
+
+  try {
+    const body = JSON.parse(text)
+    return body.detail ?? body.message ?? body.title ?? message
+  } catch {
+    return text.trim() || message
+  }
+}
+
 async function request(path, { token, ...options } = {}) {
   const response = await fetch(apiBaseUrl + path, {
     ...options,
     headers: {
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...options.headers,
     },
   })
 
   if (!response.ok) {
-    let message = `Request failed (${response.status}).`
-    try {
-      const body = await response.json()
-      message = body.detail ?? body.message ?? body.title ?? message
-    } catch { /* The response may not contain JSON. */ }
+    let message = await responseError(response)
     if (response.status === 429) {
       const retryAfter = response.headers.get('Retry-After')
       if (retryAfter) message += ` Try again in ${retryAfter} seconds.`
@@ -26,6 +35,22 @@ async function request(path, { token, ...options } = {}) {
   }
 
   return response.status === 204 ? null : response.json()
+}
+
+async function requestBlob(path, { token, ...options } = {}) {
+  const response = await fetch(apiBaseUrl + path, {
+    ...options,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...options.headers,
+    },
+  })
+
+  if (!response.ok) {
+    throw new Error(await responseError(response))
+  }
+
+  return response.blob()
 }
 
 export const backend = {
@@ -50,6 +75,16 @@ export const backend = {
   },
   getOnlineUserIds(token) {
     return request('/api/WebRtc/presence', { token })
+  },
+  uploadFallback(conversationId, file, token, ttlMinutes) {
+    const body = new FormData()
+    body.append('conversationId', conversationId)
+    body.append('file', file, file.name)
+    if (ttlMinutes) body.append('ttlMinutes', String(ttlMinutes))
+    return request('/api/Files/upload', { method: 'POST', body, token })
+  },
+  downloadStored(fileId, token) {
+    return requestBlob(`/api/Files/${fileId}/download`, { token })
   },
   connect(token, handlers) {
     const connection = new HubConnectionBuilder()

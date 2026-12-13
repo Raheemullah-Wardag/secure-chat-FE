@@ -1,6 +1,6 @@
 const CHUNK_SIZE = 64 * 1024
 const BUFFER_LIMIT = 1024 * 1024
-const CONNECTION_TIMEOUT = 30 * 1000;
+const CONNECTION_TIMEOUT = 60 * 1000
 const TRANSFER_TIMEOUT = 5 * 60 * 1000
 
 export class PeerTransferManager {
@@ -156,7 +156,7 @@ export class PeerTransferManager {
     context.connectionTimeout = setTimeout(() => {
       if (!context.complete && context.channel?.readyState !== 'open') {
         this.fail(context, new Error(
-          'Could not establish a direct peer-to-peer connection within 30 seconds. This network may require a TURN relay.',
+          'Could not establish a direct peer-to-peer connection within 60 seconds. This network may require a TURN relay.',
         ))
       }
     }, CONNECTION_TIMEOUT)
